@@ -52,12 +52,12 @@ class Filter(unittest.TestCase):
             text = unquote(line.decode("utf-8"), errors="strict")
             self.assertIn("PID: %d, /" % os.getpid(), text)
             self.assertIn("Запустив: ", text)
-            self.assertIn("…", text.split("Запит: ")[1].split("\n")[0])
+            self.assertIn("…", text.split("Команда: ")[1])
 
     def test_long_chain_keeps_both_ends(self):
         table = {n: n + 1 for n in range(100, 120)}
         table[120] = 1
-        with mock.patch.object(cov, "executable", side_effect=lambda p: "/x/" + "n%d" % p * 8), \
+        with mock.patch.object(cov, "executable", side_effect=lambda p: "/usr/bin/" + "n%d" % p * 8), \
              mock.patch.object(cov, "command_of", return_value=""):
             chain = cov.ancestors(100, table)
         self.assertTrue(chain.startswith("n101"))
@@ -73,20 +73,29 @@ class Filter(unittest.TestCase):
         finally:
             child.communicate(b"\n")
         self.assertEqual(len(text.splitlines()), 4)
-        self.assertNotIn("Fake", text.splitlines()[1])
+        self.assertNotIn("Fake", "".join(text.splitlines()[:3]))
 
     def test_clean(self):
         self.assertEqual(cov.clean("a\nb \u202ec ← d"), "a b c ? d")
+        self.assertEqual(cov.clean("a\u2800\u3164\u115fb"), "a b")
 
     def test_labels(self):
+        home = cov.HOME
         self.assertEqual(cov.label("/Applications/Warp.app/Contents/MacOS/stable", ""), "Warp")
-        self.assertEqual(cov.label("/usr/bin/evil", "/Applications/Warp.app/x"), "evil")
-        self.assertEqual(cov.label("/h/claude/versions/2.1.0", ""), "claude")
+        self.assertEqual(cov.label(home + "/.local/share/claude/versions/bundles/2.1@a/claude.app/x", ""), "claude")
         self.assertEqual(cov.label("/usr/bin/git", "git -c a=b -C /x push origin"), "git (push)")
         self.assertEqual(cov.label("/bin/sh", "/bin/sh ./deploy.sh prod"), "sh (deploy.sh)")
-        self.assertIsNone(cov.label("/bin/zsh", "-zsh"))
-        self.assertIsNone(cov.label("/bin/zsh", "/bin/zsh -c ls"))
+        self.assertEqual(cov.label("/bin/zsh", "-zsh"), "zsh")
+        self.assertEqual(cov.label("/bin/zsh", "/bin/zsh -c ls"), "zsh (-c)")
         self.assertEqual(cov.label("", ""), "?")
+
+    def test_untrusted_locations_show_full_path(self):
+        for path in ("/tmp/Warp.app/Contents/MacOS/stable", "/tmp/claude/versions/2.1.0"):
+            self.assertEqual(cov.label(path, ""), path)
+        self.assertEqual(cov.label("/tmp/zsh", "-zsh"), "/tmp/zsh")
+        self.assertEqual(cov.label("/opt/homebrew/Cellar/bash/5/bin/bash", "bash a/b.sh"),
+                         "brew:bash (b.sh)")
+        self.assertEqual(cov.label(cov.HOME + "/Warp.app/x", ""), "~/Warp.app/x")
 
 
 class Process(unittest.TestCase):

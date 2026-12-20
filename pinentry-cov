@@ -11,6 +11,7 @@ pinentry-mac пише прямо в агент: фільтр закриває с
 """
 import ctypes
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -24,7 +25,15 @@ MAX_CHAIN = 200
 MAX_DEPTH = 25
 TOOL_TIMEOUT = 1.0
 UNKNOWN = "Запит: джерело невідоме (не вдалося зібрати дані)"
-SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "login"}
+MAX_COMMAND = 300
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh"}
+# Коротку назву показуємо лише для цих місць; решту програм видно з повним шляхом.
+SYSTEM_DIRS = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/",
+               "/Library/Developer/CommandLineTools/usr/bin/")
+APP_DIRS = ("/Applications/", "/System/Applications/")
+HOME = pwd.getpwuid(os.getuid()).pw_dir
+# Літери й символи, які не мають видимого зображення, але не є пробілами в Unicode.
+BLANKS = "\u2800\u3164\u115f\u1160\uffa0\u034f\u17b4\u17b5"
 
 
 def run(*argv):
@@ -36,7 +45,8 @@ def run(*argv):
 
 def clean(text):
     """Чужий текст не повинен підробляти вигляд діалогу: без переносів, bidi і стрілок."""
-    text = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
+    text = "".join(" " if unicodedata.category(c)[0] in "CZ" or c in BLANKS else c
+                   for c in text)
     return re.sub(r" +", " ", text.replace("←", "?")).strip()
 
 
@@ -77,32 +87,37 @@ def executable(pid):
     return buffer.raw[:length].decode("utf-8", "replace") if length > 0 else ""
 
 
+def short_path(path):
+    return clean("~" + path[len(HOME):] if path.startswith(HOME + "/") else path)
+
+
 def label(path, command):
     """Назва предка за шляхом з ядра, у дужках уточнення з argv.
 
-    None для оболонки, яка нічого не пояснює.
+    Жодного предка не приховуємо: рішення за argv дало б змогу сховатися.
     """
     if not path:
         return "?"
-    app = re.match(r"/(?:[^/]+/)*?([^/]+)\.app/", path)
+    app = path.startswith(APP_DIRS) and re.match(r"/(?:[^/]+/)*?([^/]+)\.app/", path)
     if app:
         return fit(clean(app.group(1)), 40)
-    parts = path.split("/")
-    name = parts[-1]
-    if re.fullmatch(r"[\d.]+", name) and len(parts) > 3 and parts[-2] == "versions":
-        name = parts[-3]        # …/claude/versions/2.1.0 -> claude
-    words, detail = command.split(), None
-    if name in SHELLS:
-        if len(words) < 2 or words[1].startswith("-") or name == "login":
-            return None
-        detail = os.path.basename(words[1])
+    if path.startswith(HOME + "/.local/share/claude/versions/"):
+        return "claude"
+    name, words, detail = os.path.basename(path), command.split(), None
+    if path.startswith(SYSTEM_DIRS):
+        shown = name
+    elif path.startswith("/opt/homebrew/Cellar/"):
+        shown = "brew:" + fit(clean(name), 40)
+    else:
+        shown = fit(short_path(path), 80)
+    if name in SHELLS and len(words) > 1:
+        detail = words[1] if words[1].startswith("-") else os.path.basename(words[1])
     elif name == "git":
         i = 1
         while i < len(words) and words[i].startswith("-"):
             i += 2 if words[i] in ("-c", "-C") else 1
         detail = words[i] if i < len(words) else None
-    name = fit(clean(name), 40)
-    return "%s (%s)" % (name, fit(clean(detail), 40)) if detail else name
+    return "%s (%s)" % (shown, fit(clean(detail), 40)) if detail else shown
 
 
 def working_dir(pid):
@@ -119,7 +134,7 @@ def ancestors(pid, table):
         path = executable(parent)
         needs_argv = os.path.basename(path) in SHELLS | {"git"}
         name = label(path, command_of(parent) if needs_argv else "")
-        if name and (not chain or chain[-1] != name):
+        if not chain or chain[-1] != name:
             chain.append(name)
         parent = table[parent]
     if parent > 1:
@@ -147,10 +162,11 @@ def describe(pid, limit):
         cwd = None
     facts.append("Тека: " + fit(cwd or "невідома", MAX_FIELD))
     facts.append("PID: %d, %s" % (pid, fit(clean(executable(pid)) or "?", MAX_FIELD)))
-    # argv контролює процес, тому він отримує лише місце, що лишилося від фактів.
-    rest = "\n" + "\n".join(facts)
-    head = "Запит: "
-    return head + fit(command_of(pid) or "?", limit - size(rest) - size(head)) + rest
+    # argv контролює процес: він іде останнім, у лапках і лише на місці, що лишилося.
+    facts.append("Команда: «")
+    head = "\n".join(facts)
+    room = min(MAX_COMMAND, limit - size(head) - size("»"))
+    return head + fit(command_of(pid).replace("»", "?") or "?", room) + "»"
 
 
 def shorten_desc(desc):

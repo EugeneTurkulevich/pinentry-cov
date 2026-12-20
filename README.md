@@ -9,10 +9,10 @@ only.
 
 The dialog gets extra lines like these (the labels are currently in Ukrainian):
 
-    Запит: ssh-keygen -Y sign -f key.pub -n demo msg     (request)
-    Запустив: bash (demo.sh) ← claude ← Warp             (launched by)
-    Тека: /Users/me/project                              (directory)
+    Запустив: bash (demo.sh) ← zsh (-c) ← claude ← zsh ← Warp   (launched by)
+    Тека: /Users/me/project                                     (directory)
     PID: 62031, /usr/bin/ssh-keygen
+    Команда: «ssh-keygen -Y sign -f key.pub -n demo msg»        (command)
 
 ## How it works
 
