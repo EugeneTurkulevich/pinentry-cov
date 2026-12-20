@@ -62,6 +62,22 @@ directory have no effect until you run the installer again. Only the
   from argv, which a process can change, and a program can be given any name.
 - Command arguments are shown on screen, including any secrets in them.
 
+## sudo (experimental)
+
+`sudo` with `pam_smartcard` asks for the PIN in the terminal and never uses
+pinentry. `pam/` contains a PAM module that prints the same context before that
+prompt. It only informs: it always returns `PAM_IGNORE`.
+
+    cd pam
+    ./build.sh               # build and run the tests, no root needed
+    ./test_install.sh        # test the installer on a temporary root
+    sudo ./install.sh        # add the module to /etc/pam.d/sudo_local
+    sudo ./install.sh --uninstall
+
+The installer waits until you confirm that `sudo` works in another tab and
+otherwise restores the previous state. If sudo ever breaks later, remove the
+`pam_cov.so` line from `/etc/pam.d/sudo_local` from a root shell or recovery mode.
+
 ## License
 
 [MIT](LICENSE)
