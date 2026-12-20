@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -I
+"""Тестовий pinentry: пише отримані команди в лог і відповідає паролем `test`.
+
+НЕ підключати до справжнього агента: картка сприйме `test` як хибний PIN.
+"""
+import os
+import sys
+
+with open(os.path.join(os.environ["GNUPGHOME"], "pinentry.log"), "a") as log:
+    print("OK ready", flush=True)
+    for line in sys.stdin:
+        log.write(line)
+        log.flush()
+        if line.startswith("SETREPEAT"):
+            print("ERR 67109139 unsupported", flush=True)
+        elif line.startswith("GETPIN"):
+            print("D test\nOK", flush=True)
+        elif line.startswith("GETINFO pid"):
+            print("D %d\nOK" % os.getpid(), flush=True)
+        else:
+            print("OK", flush=True)
+            if line.startswith("BYE"):
+                break

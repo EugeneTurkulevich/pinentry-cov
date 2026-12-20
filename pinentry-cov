@@ -1,0 +1,152 @@
+#!/usr/bin/python3 -I
+"""pinentry-cov: показує в діалозі pinentry-mac, який процес просить ключ.
+
+Процес, запущений gpg-agent, через exec стає справжнім pinentry-mac, а дочірній
+процес фільтрує лише потік команд агент -> pinentry. Відповіді (зокрема PIN)
+pinentry-mac пише прямо в агент: фільтр закриває свій stdout і їх не бачить.
+
+Будь-яка помилка збору контексту не ламає запит: рядок іде далі без змін.
+"""
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+
+BACKEND = "/opt/homebrew/bin/pinentry-mac"
+MAX_LINE = 1000       # ліміт рядка Assuan у байтах, без \n
+MAX_COMMAND = 160
+MAX_DEPTH = 25
+TOOL_TIMEOUT = 1.0
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "login"}
+
+
+def run(*argv):
+    result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=TOOL_TIMEOUT,
+                            env={"LC_ALL": "en_US.UTF-8", "PATH": "/usr/bin:/bin"})
+    return result.stdout.decode("utf-8", "replace")
+
+
+def clean(text, limit):
+    """Чужий argv не повинен підробляти вигляд діалогу: без переносів і bidi."""
+    text = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
+    text = re.sub(r" +", " ", text).strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def process_table():
+    table = {}
+    for line in run("/bin/ps", "-axww", "-o", "pid=,ppid=,command=").splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2])
+    return table
+
+
+def label(command):
+    """Коротка назва предка або None для оболонки, яка нічого не пояснює."""
+    app = re.match(r"/.*?/([^/]+)\.app/", command)
+    if app:
+        return clean(app.group(1), 40)
+    words = command.split()
+    name = os.path.basename(words[0]).lstrip("-")
+    if name in SHELLS:
+        # `sh deploy.sh` -> deploy.sh; інтерактивна оболонка чи `sh -c` -> None
+        if len(words) > 1 and not words[1].startswith("-") and name != "login":
+            return clean(os.path.basename(words[1]), 40)
+        return None
+    if name == "git":
+        # `git -c a=b -C dir push` -> git push
+        i = 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 2 if words[i] in ("-c", "-C") else 1
+        return clean(" ".join(["git"] + words[i:i + 1]), 40)
+    return clean(name, 40)
+
+
+def working_dir(pid):
+    for line in run("/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn").splitlines():
+        if line.startswith("n"):
+            return clean(line[1:], 100)
+    return None
+
+
+def describe(pid):
+    table = process_table()
+    if pid not in table:
+        return "Запит від процесу %d (уже завершився)" % pid
+    parent, command = table[pid]
+    lines = ["Запит: %s" % clean(command, MAX_COMMAND)]
+    chain, seen = [], {pid}
+    while parent > 1 and parent in table and parent not in seen and len(seen) < MAX_DEPTH:
+        seen.add(parent)
+        parent, ancestor = table[parent]
+        name = label(ancestor)
+        if name and (not chain or chain[-1] != name):
+            chain.append(name)
+    if chain:
+        lines.append("Запустив: %s" % " ← ".join(chain))
+    try:
+        cwd = working_dir(pid)
+        if cwd:
+            lines.append("Тека: %s" % cwd)
+    except Exception:
+        pass
+    lines.append("PID: %d" % pid)
+    return "\n".join(lines)
+
+
+def escape(char):
+    return {"%": "%25", "\n": "%0A", "\r": "%0D"}.get(char, char).encode("utf-8", "replace")
+
+
+def add_context(line, context):
+    """Дописує контекст до SETDESC, не перевищуючи ліміт рядка Assuan."""
+    body = line.rstrip(b"\r\n")
+    out = bytearray(body + b"%0A%0A")
+    for char in context:
+        piece = escape(char)
+        if len(out) + len(piece) > MAX_LINE:
+            break
+        out += piece
+    return bytes(out) + b"\n" if len(out) <= MAX_LINE else line
+
+
+def filter_commands(source, sink):
+    owner = context = None
+    for line in iter(source.readline, b""):
+        try:
+            match = re.match(rb"OPTION owner=(\d+)", line)
+            if match:
+                owner, context = int(match.group(1)), None
+            elif line.startswith(b"SETDESC ") and owner:
+                if context is None:
+                    context = describe(owner)
+                line = add_context(line, context)
+        except Exception:
+            pass
+        sink.write(line)
+        sink.flush()
+
+
+def main(backend=BACKEND):
+    read_end, write_end = os.pipe()
+    if os.fork() == 0:
+        try:
+            os.close(read_end)
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, 1)
+            filter_commands(sys.stdin.buffer, os.fdopen(write_end, "wb"))
+        except BaseException:
+            pass
+        finally:
+            os._exit(0)
+    os.close(write_end)
+    os.dup2(read_end, 0)
+    os.close(read_end)
+    os.execv(backend, [backend] + sys.argv[1:])
+
+
+if __name__ == "__main__":
+    main()
