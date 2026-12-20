@@ -32,36 +32,61 @@ class Filter(unittest.TestCase):
         self.assertIn("PID: %d" % os.getpid(), unquote(out[2].decode()))
         self.assertEqual(out[3], b"GETPIN")
 
-    def test_without_owner_unchanged(self):
-        self.assertEqual(filtered(b"SETDESC hi\nGETPIN\n"), b"SETDESC hi\nGETPIN\n")
-
-    def test_failure_passes_line_through(self):
+    def test_unknown_source_is_marked(self):
+        self.assertIn("джерело невідоме", unquote(filtered(b"SETDESC hi\n").decode()))
         data = b"OPTION owner=5/501 host\nSETDESC hi\nGETPIN\n"
-        with mock.patch.object(cov, "process_table", side_effect=RuntimeError):
-            self.assertEqual(filtered(data), data)
+        with mock.patch.object(cov, "parents", side_effect=RuntimeError):
+            out = unquote(filtered(data).decode())
+        self.assertIn("джерело невідоме", out)
+        self.assertTrue(out.endswith("\nGETPIN\n"))
 
     def test_dead_owner(self):
-        self.assertIn("уже завершився", cov.describe(99999999))
+        self.assertIn("уже завершився", cov.describe(99999999, 500))
 
-    def test_line_limit_and_whole_characters(self):
-        line = cov.add_context(b"SETDESC x\n", "ї%" * 2000)
-        self.assertLessEqual(len(line), cov.MAX_LINE + 1)
-        line.decode("utf-8")
-        self.assertRegex(line.decode(), r"(ї|%25)\n$")
+    def test_facts_survive_hostile_argv_and_long_desc(self):
+        for noise in ("x" * 5000, "%" * 5000, "ї" * 5000):
+            with mock.patch.object(cov, "command_of", return_value=noise), \
+                 mock.patch.object(cov, "working_dir", return_value=noise):
+                line = cov.add_context(b"SETDESC " + b"%25" * 320 + b"\n", os.getpid())
+            self.assertLessEqual(len(line), cov.MAX_LINE + 1)
+            text = unquote(line.decode("utf-8"), errors="strict")
+            self.assertIn("PID: %d, /" % os.getpid(), text)
+            self.assertIn("Запустив: ", text)
+            self.assertIn("…", text.split("Запит: ")[1].split("\n")[0])
 
-    def test_full_description_unchanged(self):
-        line = b"SETDESC " + b"x" * 992 + b"\n"
-        self.assertEqual(cov.add_context(line, "ctx"), line)
+    def test_long_chain_keeps_both_ends(self):
+        table = {n: n + 1 for n in range(100, 120)}
+        table[120] = 1
+        with mock.patch.object(cov, "executable", side_effect=lambda p: "/x/" + "n%d" % p * 8), \
+             mock.patch.object(cov, "command_of", return_value=""):
+            chain = cov.ancestors(100, table)
+        self.assertTrue(chain.startswith("n101"))
+        self.assertIn("← … ←", chain)
+        self.assertIn("n120", chain.split(" ← ")[-1])
 
-    def test_argv_cannot_forge_lines(self):
-        self.assertEqual(cov.clean("a\nЗапит: \u202eb", 50), "a Запит: b")
+    def test_real_process_cannot_forge_rows(self):
+        """U+2028 та перенос у справжньому argv не створюють рядків і предків."""
+        fake = "x\u2028%d 1 /Applications/Fake.app/Contents/MacOS/f\nЗапустив: Fake" % os.getpid()
+        child = subprocess.Popen([sys.executable, "-c", "input()", fake], stdin=subprocess.PIPE)
+        try:
+            text = cov.describe(child.pid, 600)
+        finally:
+            child.communicate(b"\n")
+        self.assertEqual(len(text.splitlines()), 4)
+        self.assertNotIn("Fake", text.splitlines()[1])
+
+    def test_clean(self):
+        self.assertEqual(cov.clean("a\nb \u202ec ← d"), "a b c ? d")
 
     def test_labels(self):
-        self.assertEqual(cov.label("/Applications/Warp.app/Contents/MacOS/stable x"), "Warp")
-        self.assertEqual(cov.label("git -c a=b -C /x push origin"), "git push")
-        self.assertEqual(cov.label("/bin/sh ./deploy.sh prod"), "deploy.sh")
-        self.assertIsNone(cov.label("-zsh"))
-        self.assertIsNone(cov.label("/bin/zsh -c ls"))
+        self.assertEqual(cov.label("/Applications/Warp.app/Contents/MacOS/stable", ""), "Warp")
+        self.assertEqual(cov.label("/usr/bin/evil", "/Applications/Warp.app/x"), "evil")
+        self.assertEqual(cov.label("/h/claude/versions/2.1.0", ""), "claude")
+        self.assertEqual(cov.label("/usr/bin/git", "git -c a=b -C /x push origin"), "git (push)")
+        self.assertEqual(cov.label("/bin/sh", "/bin/sh ./deploy.sh prod"), "sh (deploy.sh)")
+        self.assertIsNone(cov.label("/bin/zsh", "-zsh"))
+        self.assertIsNone(cov.label("/bin/zsh", "/bin/zsh -c ls"))
+        self.assertEqual(cov.label("", ""), "?")
 
 
 class Process(unittest.TestCase):

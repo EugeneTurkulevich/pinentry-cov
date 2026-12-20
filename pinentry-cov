@@ -5,8 +5,11 @@
 процес фільтрує лише потік команд агент -> pinentry. Відповіді (зокрема PIN)
 pinentry-mac пише прямо в агент: фільтр закриває свій stdout і їх не бачить.
 
-Будь-яка помилка збору контексту не ламає запит: рядок іде далі без змін.
+Будь-яка помилка збору контексту не ламає запит: діалог з'являється з позначкою,
+що джерело невідоме. Імена програм беруться з ядра (proc_pidpath), а не з argv,
+який процес може підмінити.
 """
+import ctypes
 import os
 import re
 import subprocess
@@ -15,9 +18,12 @@ import unicodedata
 
 BACKEND = "/opt/homebrew/bin/pinentry-mac"
 MAX_LINE = 1000       # ліміт рядка Assuan у байтах, без \n
-MAX_COMMAND = 160
+MAX_DESC = 400        # опис від агента; решта рядка гарантовано лишається контексту
+MAX_FIELD = 110
+MAX_CHAIN = 200
 MAX_DEPTH = 25
 TOOL_TIMEOUT = 1.0
+UNKNOWN = "Запит: джерело невідоме (не вдалося зібрати дані)"
 SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "login"}
 
 
@@ -28,102 +34,154 @@ def run(*argv):
     return result.stdout.decode("utf-8", "replace")
 
 
-def clean(text, limit):
-    """Чужий argv не повинен підробляти вигляд діалогу: без переносів і bidi."""
+def clean(text):
+    """Чужий текст не повинен підробляти вигляд діалогу: без переносів, bidi і стрілок."""
     text = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
-    text = re.sub(r" +", " ", text).strip()
-    return text if len(text) <= limit else text[:limit - 1] + "…"
-
-
-def process_table():
-    table = {}
-    for line in run("/bin/ps", "-axww", "-o", "pid=,ppid=,command=").splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            table[int(parts[0])] = (int(parts[1]), parts[2])
-    return table
-
-
-def label(command):
-    """Коротка назва предка або None для оболонки, яка нічого не пояснює."""
-    app = re.match(r"/.*?/([^/]+)\.app/", command)
-    if app:
-        return clean(app.group(1), 40)
-    words = command.split()
-    name = os.path.basename(words[0]).lstrip("-")
-    if name in SHELLS:
-        # `sh deploy.sh` -> deploy.sh; інтерактивна оболонка чи `sh -c` -> None
-        if len(words) > 1 and not words[1].startswith("-") and name != "login":
-            return clean(os.path.basename(words[1]), 40)
-        return None
-    if name == "git":
-        # `git -c a=b -C dir push` -> git push
-        i = 1
-        while i < len(words) and words[i].startswith("-"):
-            i += 2 if words[i] in ("-c", "-C") else 1
-        return clean(" ".join(["git"] + words[i:i + 1]), 40)
-    return clean(name, 40)
-
-
-def working_dir(pid):
-    for line in run("/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn").splitlines():
-        if line.startswith("n"):
-            return clean(line[1:], 100)
-    return None
-
-
-def describe(pid):
-    table = process_table()
-    if pid not in table:
-        return "Запит від процесу %d (уже завершився)" % pid
-    parent, command = table[pid]
-    lines = ["Запит: %s" % clean(command, MAX_COMMAND)]
-    chain, seen = [], {pid}
-    while parent > 1 and parent in table and parent not in seen and len(seen) < MAX_DEPTH:
-        seen.add(parent)
-        parent, ancestor = table[parent]
-        name = label(ancestor)
-        if name and (not chain or chain[-1] != name):
-            chain.append(name)
-    if chain:
-        lines.append("Запустив: %s" % " ← ".join(chain))
-    try:
-        cwd = working_dir(pid)
-        if cwd:
-            lines.append("Тека: %s" % cwd)
-    except Exception:
-        pass
-    lines.append("PID: %d" % pid)
-    return "\n".join(lines)
+    return re.sub(r" +", " ", text.replace("←", "?")).strip()
 
 
 def escape(char):
     return {"%": "%25", "\n": "%0A", "\r": "%0D"}.get(char, char).encode("utf-8", "replace")
 
 
-def add_context(line, context):
-    """Дописує контекст до SETDESC, не перевищуючи ліміт рядка Assuan."""
-    body = line.rstrip(b"\r\n")
-    out = bytearray(body + b"%0A%0A")
-    for char in context:
-        piece = escape(char)
-        if len(out) + len(piece) > MAX_LINE:
+def size(text):
+    return sum(len(escape(c)) for c in text)
+
+
+def fit(text, limit):
+    """Обрізає до limit байтів у кодуванні Assuan і завжди позначає обрізання."""
+    if size(text) <= limit:
+        return text
+    used, kept = size("…"), []
+    for char in text:
+        used += len(escape(char))
+        if used > limit:
             break
-        out += piece
-    return bytes(out) + b"\n" if len(out) <= MAX_LINE else line
+        kept.append(char)
+    return "".join(kept) + "…"
+
+
+def parents():
+    """PID -> PPID; у цьому виводі ps немає тексту, який контролює чужий процес."""
+    rows = (line.split() for line in run("/bin/ps", "-ax", "-o", "pid=,ppid=").split("\n"))
+    return {int(row[0]): int(row[1]) for row in rows if len(row) == 2}
+
+
+def command_of(pid):
+    return clean(run("/bin/ps", "-ww", "-o", "command=", "-p", str(pid)))
+
+
+def executable(pid):
+    buffer = ctypes.create_string_buffer(4096)
+    length = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buffer, len(buffer))
+    return buffer.raw[:length].decode("utf-8", "replace") if length > 0 else ""
+
+
+def label(path, command):
+    """Назва предка за шляхом з ядра, у дужках уточнення з argv.
+
+    None для оболонки, яка нічого не пояснює.
+    """
+    if not path:
+        return "?"
+    app = re.match(r"/(?:[^/]+/)*?([^/]+)\.app/", path)
+    if app:
+        return fit(clean(app.group(1)), 40)
+    parts = path.split("/")
+    name = parts[-1]
+    if re.fullmatch(r"[\d.]+", name) and len(parts) > 3 and parts[-2] == "versions":
+        name = parts[-3]        # …/claude/versions/2.1.0 -> claude
+    words, detail = command.split(), None
+    if name in SHELLS:
+        if len(words) < 2 or words[1].startswith("-") or name == "login":
+            return None
+        detail = os.path.basename(words[1])
+    elif name == "git":
+        i = 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 2 if words[i] in ("-c", "-C") else 1
+        detail = words[i] if i < len(words) else None
+    name = fit(clean(name), 40)
+    return "%s (%s)" % (name, fit(clean(detail), 40)) if detail else name
+
+
+def working_dir(pid):
+    for line in run("/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn").split("\n"):
+        if line.startswith("n"):
+            return clean(line[1:])
+    return None
+
+
+def ancestors(pid, table):
+    chain, seen, parent = [], {pid}, table[pid]
+    while parent > 1 and parent in table and parent not in seen and len(seen) < MAX_DEPTH:
+        seen.add(parent)
+        path = executable(parent)
+        needs_argv = os.path.basename(path) in SHELLS | {"git"}
+        name = label(path, command_of(parent) if needs_argv else "")
+        if name and (not chain or chain[-1] != name):
+            chain.append(name)
+        parent = table[parent]
+    if parent > 1:
+        chain.append("…")
+    # Довгий ланцюжок скорочуємо посередині: важливі найближчий предок і корінь.
+    shortened = chain
+    while size(" ← ".join(shortened)) > MAX_CHAIN and len(chain) > 2:
+        del chain[len(chain) // 2]
+        middle = (len(chain) + 1) // 2
+        shortened = chain[:middle] + ["…"] + chain[middle:]
+    return " ← ".join(shortened)
+
+
+def describe(pid, limit):
+    table = parents()
+    if pid not in table:
+        return fit("Запит від процесу %d (уже завершився)" % pid, limit)
+    facts = []
+    chain = ancestors(pid, table)
+    if chain:
+        facts.append("Запустив: " + chain)
+    try:
+        cwd = working_dir(pid)
+    except Exception:
+        cwd = None
+    facts.append("Тека: " + fit(cwd or "невідома", MAX_FIELD))
+    facts.append("PID: %d, %s" % (pid, fit(clean(executable(pid)) or "?", MAX_FIELD)))
+    # argv контролює процес, тому він отримує лише місце, що лишилося від фактів.
+    rest = "\n" + "\n".join(facts)
+    head = "Запит: "
+    return head + fit(command_of(pid) or "?", limit - size(rest) - size(head)) + rest
+
+
+def shorten_desc(desc):
+    """Обрізає вже закодований опис, не розриваючи %XX і символи UTF-8."""
+    if len(desc) <= MAX_DESC:
+        return desc
+    cut = desc[:MAX_DESC - 3]
+    cut = re.sub(rb"%[0-9A-Fa-f]?$", b"", cut)
+    return cut.decode("utf-8", "ignore").encode("utf-8") + "…".encode("utf-8")
+
+
+def add_context(line, owner):
+    prefix = b"SETDESC "
+    body = prefix + shorten_desc(line[len(prefix):].rstrip(b"\r\n")) + b"%0A%0A"
+    limit = MAX_LINE - len(body)
+    try:
+        context = describe(owner, limit) if owner else UNKNOWN
+    except Exception:
+        context = UNKNOWN
+    return body + b"".join(escape(c) for c in fit(context, limit)) + b"\n"
 
 
 def filter_commands(source, sink):
-    owner = context = None
+    owner = None
     for line in iter(source.readline, b""):
         try:
             match = re.match(rb"OPTION owner=(\d+)", line)
             if match:
-                owner, context = int(match.group(1)), None
-            elif line.startswith(b"SETDESC ") and owner:
-                if context is None:
-                    context = describe(owner)
-                line = add_context(line, context)
+                owner = int(match.group(1))
+            elif line.startswith(b"SETDESC "):
+                line = add_context(line, owner)
         except Exception:
             pass
         sink.write(line)
