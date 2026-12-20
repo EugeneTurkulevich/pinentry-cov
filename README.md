@@ -50,6 +50,27 @@ The agent runs the copy in `~/.local/libexec/pinentry-cov`, so edits in this
 directory have no effect until you run the installer again. Only the
 `pinentry-program` line in `gpg-agent.conf` is changed.
 
+## SSH fails once after sudo
+
+If the same YubiKey serves both `sudo` (PIV) and SSH through `gpg-agent` (OpenPGP),
+the first SSH connection after `sudo` may fail with `Permission denied (publickey)`
+and no PIN dialog, while the next one works. This happens with or without this
+project: macOS resets the card after the sudo session, and `scdaemon` notices only
+when its next command fails (`pcsc_transmit failed: reset card`).
+
+Workaround: put this line at the top of `~/.ssh/config`, before the first `Host`:
+
+    Match exec "/opt/homebrew/bin/gpg-connect-agent --no-autostart 'scd apdu 00CA004F00' 'scd serialno openpgp' /bye"
+
+It runs before every SSH connection and takes the failure instead of the real
+request. It only reads the applet ID and needs no PIN. Both commands are required:
+in our tests either one alone did not help. If the file does not start with a
+`Host` or `Match` line, add `Host *` after it, otherwise the options below would
+depend on this command succeeding.
+
+SSH will still ask for the PIN again after `sudo`, because the reset clears it.
+Direct `gpg` calls are not covered. Tested with GnuPG 2.5.24 on macOS 27.3.
+
 ## Limitations
 
 - The wrapper covers only requests that go through `gpg-agent` (SSH, GPG). For
