@@ -19,13 +19,13 @@ enum {
     LINE_MAX_BYTES = 480,   // OpenPAM обрізає повідомлення до 512 байтів
     LABEL_MAX = 59,
     DETAIL_MAX = 18,
-    COMMAND_MAX = 400,
+    WRAP = 440,             // довші ланцюжок і команда переносяться на новий рядок
+    COMMAND_LINES = 8,
     MAX_DEPTH = 25,
-    NEAREST = 5,            // у довгому ланцюжку лишаємо найближчих предків
-    ROOTS = 2,              // і корінь
 };
 
 typedef struct { char text[LINE_MAX_BYTES + 1]; size_t len; } line_t;
+typedef void (*emit_t)(void *context, const char *text);
 typedef struct { char *data; size_t size; const char *arg, *end; int argc; } args_t;
 
 // Декодує один символ UTF-8; повертає довжину або 0 для хибної послідовності.
@@ -185,48 +185,75 @@ static pid_t parent_of(pid_t pid) {
     return n == (int)sizeof info ? (pid_t)info.pbsi_ppid : 0;
 }
 
-static void chain(line_t *out, pid_t pid, const char *home) {
-    pid_t pids[MAX_DEPTH];
-    int count = 0;
-    line_t previous = {.len = 0};
-    for (pid_t p = parent_of(pid); p > 1 && count < MAX_DEPTH; p = parent_of(p)) pids[count++] = p;
-    put(out, "Запустив: ");
-    if (!count) put(out, "невідомо");
-    for (int i = 0; i < count; i++) {
-        if (count > NEAREST + ROOTS && i == NEAREST) {
-            put(out, " ← …");
-            i = count - ROOTS;
-        }
+static void flush(line_t *line, emit_t emit, void *context) {
+    emit(context, line->text);
+    *line = (line_t){.len = 0};
+    put(line, "  ");
+}
+
+// Нікого не пропускає: інакше довгим ланцюжком можна сховати проміжний процес.
+static void chain(pid_t pid, const char *home, emit_t emit, void *context) {
+    line_t out = {.len = 0}, previous = {.len = 0};
+    pid_t p = parent_of(pid);
+    int depth = 0;
+    put(&out, "Запустив: ");
+    if (p < 1) put(&out, "невідомо");
+    for (; p > 1 && depth < MAX_DEPTH; p = parent_of(p), depth++) {
         char path[PROC_PIDPATHINFO_MAXSIZE] = "";
-        if (proc_pidpath(pids[i], path, sizeof path) <= 0) path[0] = 0;
+        if (proc_pidpath(p, path, sizeof path) <= 0) path[0] = 0;
         args_t args;
-        if (!args_open(&args, pids[i])) args.argc = 0;
+        if (!args_open(&args, p)) args.argc = 0;
         line_t item = {.len = 0};
         label(&item, path, &args, home);
         free(args.data);
-        if (i && !strcmp(item.text, previous.text)) continue;
-        if (i) put(out, " ← ");
-        put(out, item.text);
+        if (depth && !strcmp(item.text, previous.text)) continue;
+        if (out.len + item.len > WRAP) flush(&out, emit, context);
+        if (depth) put(&out, "← ");
+        put(&out, item.text);
+        put(&out, " ");
         previous = item;
     }
+    emit(context, out.text);
+    if (p > 1) emit(context, "УВАГА: ланцюжок запуску показано не повністю");
 }
 
-static void command(line_t *out, pid_t pid) {
-    args_t args;
-    line_t joined = {.len = 0};
+// argv[0] процес обирає сам, тому програму беремо з ядра. Пробіли стискаються, а
+// довга команда переноситься: заповнювач не виштовхне справжню команду непомітно.
+static void command(args_t *args, const char *path, emit_t emit, void *context) {
+    line_t out = {.len = 0};
     size_t n;
-    bool first = true, cut = false;
-    if (args_open(&args, pid)) {
-        for (const char *s; (s = args_next(&args, &n)); first = false) {
-            if (joined.len + 8 > COMMAND_MAX) { cut = true; break; }
-            if (!first) put(&joined, " ");
-            put_untrusted(&joined, s, n, COMMAND_MAX - joined.len);
+    int lines = 1;
+    bool space = false;
+    put(&out, "Команда: «");
+    put_untrusted(&out, *path ? path : "?", *path ? strlen(path) : 1, 200);
+    args_next(args, &n);
+    for (const char *s; (s = args_next(args, &n));) {
+        space = true;
+        for (size_t i = 0; i < n;) {
+            uint32_t c;
+            size_t used = decode((const unsigned char *)s + i, n - i, &c);
+            bool ok = used && allowed(c);
+            const char *at = s + i;
+            i += used ? used : 1;
+            if (ok && c == ' ') { space = true; continue; }
+            if (out.len > WRAP) {
+                if (lines++ == COMMAND_LINES) {
+                    put(&out, "…»");
+                    emit(context, out.text);
+                    emit(context, "УВАГА: команда надто довга, показано не повністю");
+                    return;
+                }
+                flush(&out, emit, context);
+            }
+            if (space) put(&out, " ");
+            space = false;
+            char one[5] = "?";
+            if (ok) { memcpy(one, at, used); one[used] = 0; }
+            put(&out, one);
         }
     }
-    free(args.data);
-    put(out, "Команда: «");
-    put(out, joined.len ? joined.text : "?");
-    put(out, cut ? " …»" : "»");
+    put(&out, "»");
+    emit(context, out.text);
 }
 
 static void directory(line_t *out, const char *home) {
@@ -240,9 +267,14 @@ static void directory(line_t *out, const char *home) {
     put_untrusted(out, rest, strlen(rest), 200);
 }
 
+static void show(void *pamh, const char *text) {
+    pam_info(pamh, "%s", text);
+}
+
 PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv) {
-    (void)argc; (void)argv;
-    if (flags & PAM_SILENT) return PAM_IGNORE;
+    // PAM_SILENT ігноруємо свідомо: sudo передає його завжди (pam_silent увімкнено
+    // за замовчуванням), а показати контекст - єдине призначення модуля.
+    (void)flags; (void)argc; (void)argv;
     const char *user = NULL, *home = NULL;
     struct passwd entry, *found = NULL;
     char storage[4096];
@@ -250,15 +282,16 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         !getpwnam_r(user, &entry, storage, sizeof storage, &found) && found)
         home = found->pw_dir;
 
+    chain(getpid(), home, show, pamh);
     line_t line = {.len = 0};
-    chain(&line, getpid(), home);
-    pam_info(pamh, "%s", line.text);
-    line = (line_t){.len = 0};
     directory(&line, home);
-    pam_info(pamh, "%s", line.text);
-    line = (line_t){.len = 0};
-    command(&line, getpid());
-    pam_info(pamh, "%s", line.text);
+    show(pamh, line.text);
+    char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+    if (proc_pidpath(getpid(), path, sizeof path) <= 0) path[0] = 0;
+    args_t args;
+    if (!args_open(&args, getpid())) args.argc = 0;
+    command(&args, path, show, pamh);
+    free(args.data);
     return PAM_IGNORE;
 }
 

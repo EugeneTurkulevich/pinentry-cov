@@ -60,7 +60,8 @@ case ${1:-} in
 esac
 
 [[ -f $built ]] || fail "спершу запустіть ./build.sh (без sudo)"
-[[ $built -nt $here/pam_cov.c ]] || fail "pam_cov.c новіший за збірку, запустіть ./build.sh"
+# bash 3.2 порівнює час до секунди, тому однаковий час вважаємо свіжою збіркою
+[[ ! $here/pam_cov.c -nt $built ]] || fail "pam_cov.c новіший за збірку, запустіть ./build.sh"
 lipo "$built" -verify_arch arm64e || fail "у збірці немає arm64e"
 grep -Eq '^[ \t]*auth[ \t]+include[ \t]+sudo_local' "$root/etc/pam.d/sudo" ||
     fail "/etc/pam.d/sudo не підключає sudo_local"

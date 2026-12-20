@@ -11,4 +11,4 @@ clang "${flags[@]}" -o build/test_pam test_pam.c -lpam
 ./build/test_unit
 ./build/test_pam "$PWD/build/pam_cov.so" $'чужий\033[2Jтекст' 'два слова'
 ./build/test_pam "$PWD/build/pam_cov.so" "$(printf 'x%.0s' {1..5000})" > build/long.txt
-tail -1 build/long.txt
+tail -2 build/long.txt

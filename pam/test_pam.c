@@ -45,8 +45,10 @@ int main(int argc, char **argv) {
     void *module = argc > 1 ? dlopen(argv[1], RTLD_NOW) : NULL;
     auth_fn auth = module ? (auth_fn)dlsym(module, "pam_sm_authenticate") : NULL;
     if (!auth) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
-    if (call(auth, talk, 0) != PAM_IGNORE || lines != 3 || longest >= 500) return 1;
-    if (call(auth, talk, PAM_SILENT) != PAM_IGNORE || lines != 3) return 1;
+    if (call(auth, talk, 0) != PAM_IGNORE || lines < 3 || longest >= 500) return 1;
+    int before = lines;
+    // sudo завжди передає PAM_SILENT, контекст має з'явитися й тоді
+    if (call(auth, talk, PAM_SILENT) != PAM_IGNORE || lines != 2 * before) return 1;
     if (call(auth, refuse, 0) != PAM_IGNORE) return 1;   // відмова діалогу не впливає на sudo
     puts("pam: OK");
     return 0;

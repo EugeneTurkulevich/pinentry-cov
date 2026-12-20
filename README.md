@@ -52,8 +52,8 @@ directory have no effect until you run the installer again. Only the
 
 ## Limitations
 
-- Covers only requests that go through `gpg-agent` (SSH, GPG). `sudo` with
-  `pam_smartcard` does not use pinentry.
+- The wrapper covers only requests that go through `gpg-agent` (SSH, GPG). For
+  `sudo`, install the PAM module above.
 - The dialog appears only when a PIN is needed, not for every signature. Enable
   the YubiKey touch policy if you want to confirm each use.
 - Requests over `ForwardAgent` look like the local `ssh` process.
@@ -62,11 +62,16 @@ directory have no effect until you run the installer again. Only the
   from argv, which a process can change, and a program can be given any name.
 - Command arguments are shown on screen, including any secrets in them.
 
-## sudo (experimental)
+## sudo
 
 `sudo` with `pam_smartcard` asks for the PIN in the terminal and never uses
 pinentry. `pam/` contains a PAM module that prints the same context before that
 prompt. It only informs: it always returns `PAM_IGNORE`.
+
+    Запустив: zsh (-g) ← Warp                  (launched by)
+    Тека: ~/project                            (directory)
+    Команда: «/usr/bin/sudo -k true»           (command)
+    Enter PIN for '…':
 
     cd pam
     ./build.sh               # build and run the tests, no root needed
@@ -77,6 +82,10 @@ prompt. It only informs: it always returns `PAM_IGNORE`.
 The installer waits until you confirm that `sudo` works in another tab and
 otherwise restores the previous state. If sudo ever breaks later, remove the
 `pam_cov.so` line from `/etc/pam.d/sudo_local` from a root shell or recovery mode.
+
+The context is shown only when sudo authenticates, not while its credential cache
+is valid. The module ignores `PAM_SILENT`, which sudo sets by default, so scripts
+calling `sudo -n` may print these lines too. Tested with sudo 1.9.17p2 on macOS 27.3.
 
 ## License
 

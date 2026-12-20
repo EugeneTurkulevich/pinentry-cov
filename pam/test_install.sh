@@ -19,14 +19,18 @@ pristine() {
     [[ $(stat -f %Lp "$p") == 444 ]] || die "$1: права"
 }
 
-echo no | ./install.sh > /dev/null 2>&1 && die "no прийнято"; pristine "відмова"
-sleep 6 | ./install.sh > /dev/null 2>&1 && die "тайм-аут прийнято"; pristine "тайм-аут"
+# Скасування має сенс перевіряти лише після того, як модуль справді підключився.
+reached() { grep -q 'Введіть yes' "$r/log" || { cat "$r/log" >&2; die "$1: не дійшло до підтвердження"; }; }
+echo no | ./install.sh > "$r/log" 2>&1 && die "no прийнято"; reached "відмова"; pristine "відмова"
+mkfifo "$r/in"; exec 9<> "$r/in"
+./install.sh < "$r/in" > "$r/log" 2>&1 && die "тайм-аут прийнято"; reached "тайм-аут"; pristine "тайм-аут"
+exec 9>&-; rm "$r/in"
 for sig in INT TERM HUP; do
     mkfifo "$r/in"; exec 9<> "$r/in"
     python='import signal,os,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])'
     /usr/bin/python3 -c "$python" ./install.sh < "$r/in" > "$r/log" 2>&1 & pid=$!
     for _ in {1..50}; do grep -q 'Введіть yes' "$r/log" && break; sleep 0.1; done
-    grep -q pam_cov.so "$p" || die "$sig: модуль не підключився"
+    reached "$sig"; grep -q pam_cov.so "$p" || die "$sig: модуль не підключився"
     kill -"$sig" "$pid"; wait "$pid" && die "$sig: успіх"
     exec 9>&-; rm "$r/in"; pristine "$sig"
 done
@@ -38,10 +42,11 @@ cmp -s build/pam_cov.so "$m" || die "модуль не той"
 cp "$p" "$r/installed"
 echo yes | ./install.sh > /dev/null; cmp -s "$r/installed" "$p" || die "повторне встановлення"
 chmod u+w "$m"; echo old > "$m"
-echo no | ./install.sh > /dev/null 2>&1 && die "no прийнято"
+echo no | ./install.sh > "$r/log" 2>&1 && die "no прийнято"; reached "оновлення"
 [[ $(cat "$m") == old ]] || die "стару версію модуля не повернуто"
 cmp -s "$r/installed" "$p" || die "політику оновлення не повернуто"
 ./install.sh --uninstall > /dev/null; pristine "видалення"
 chmod 777 "$r/Library/Security"
-echo yes | ./install.sh > /dev/null 2>&1 && die "небезпечну теку прийнято"
+echo yes | ./install.sh > "$r/log" 2>&1 && die "небезпечну теку прийнято"
+grep -q 'доступний для запису іншим' "$r/log" || die "небезпечна тека: інша помилка"
 echo "install: OK"

@@ -17,6 +17,22 @@ static const char *labeled(const char *path, const char *packed, size_t size, in
     label(&line, path, &args, "/Users/me");
     return line.text;
 }
+static char shown[8192];
+static int shown_lines;
+static void collect(void *context, const char *text) {
+    (void)context;
+    assert(strlen(text) < 500 && strlen(shown) + 500 < sizeof shown);
+    strcat(strcat(shown, text), "\n");
+    shown_lines++;
+}
+static const char *commanded(const char *packed, size_t size, int argc) {
+    args_t args = {.arg = packed, .end = packed + size, .argc = argc};
+    shown[0] = 0;
+    shown_lines = 0;
+    command(&args, "/usr/bin/sudo", collect, NULL);
+    return shown;
+}
+
 #define LABEL(path, packed, argc) labeled(path, packed, sizeof(packed), argc)
 #define SAME(a, b) do { const char *x = (a); if (strcmp(x, b)) { \
     fprintf(stderr, "%d: '%s' != '%s'\n", __LINE__, x, b); return 1; } } while (0)
@@ -43,6 +59,17 @@ int main(void) {
     SAME(LABEL("/usr/bin/git", "git\0-c", 900), "git");
     SAME(LABEL("", "", 0), "?");
 
+    SAME(commanded("fake\0-k\0true", 13, 3), "Команда: «/usr/bin/sudo -k true»\n");
+    SAME(commanded("sudo\0a    \0\0   \0b", 17, 5), "Команда: «/usr/bin/sudo a b»\n");
+    char padded[6000] = "sudo";
+    memset(padded + 5, ' ', 2000);
+    memcpy(padded + 2006, "evil", 5);
+    SAME(commanded(padded, 2011, 3), "Команда: «/usr/bin/sudo evil»\n");
+    memset(padded + 5, 'x', 2000);
+    assert(strstr(commanded(padded, 2011, 3), " evil»") && !strstr(shown, "УВАГА"));
+    memset(padded + 5, 'x', 5990);
+    assert(strstr(commanded(padded, 5995, 2), "УВАГА") && shown_lines == COMMAND_LINES + 1);
+
     srandom(1);
     for (int round = 0; round < 300000; round++) {
         size_t n = (size_t)random() % 120, max = (size_t)random() % 70;
@@ -57,6 +84,7 @@ int main(void) {
             p += used;
         }
         if (n) assert(strlen(labeled("/bin/sh", raw, n, (int)random())) <= LABEL_MAX);
+        if (n) commanded(raw, n, (int)random());
         free(raw);
     }
     puts("unit: OK");
