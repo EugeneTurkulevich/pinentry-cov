@@ -1,42 +1,67 @@
 # pinentry-cov
 
-Обгортка над `pinentry-mac`: дописує в діалог PIN, який процес просить ключ,
-хто його запустив і з якої теки. Прототип.
+[Українська](README.uk.md)
 
-## Як працює
+A wrapper around `pinentry-mac` that shows **who is asking for your key**: the
+command, what launched it, and its working directory. Useful when SSH or GPG
+keys live on a YubiKey and a PIN dialog appears out of nowhere. Prototype, macOS
+only.
 
-`gpg-agent` передає pinentry рядок `OPTION owner=<pid>/<uid> <host>`, але
-`pinentry-mac` його не показує. Обгортка за PID відновлює ланцюжок процесів і
-дописує його в `SETDESC`.
+The dialog gets extra lines like these (the labels are currently in Ukrainian):
 
-    gpg-agent ── команди ──► фільтр ──► pinentry-mac
-    gpg-agent ◄──────── PIN ─────────── pinentry-mac
+    Запит: ssh-keygen -Y sign -f key.pub -n demo msg     (request)
+    Запустив: bash (demo.sh) ← claude ← Warp             (launched by)
+    Тека: /Users/me/project                              (directory)
+    PID: 62031, /usr/bin/ssh-keygen
 
-PIN через фільтр не проходить. Якщо контекст зібрати не вдалося, діалог
-з'являється з позначкою «джерело невідоме».
+## How it works
 
-## Перевірка
+`gpg-agent` already tells pinentry the client PID (`OPTION owner=<pid>/<uid> <host>`),
+but `pinentry-mac` does not display it. The wrapper resolves the process chain
+from that PID and appends it to `SETDESC`.
+
+    gpg-agent ── commands ──► filter ──► pinentry-mac
+    gpg-agent ◄───────── PIN ─────────── pinentry-mac
+
+The PIN never passes through the filter. If the context cannot be collected, the
+dialog still appears, marked as coming from an unknown source.
+
+## Requirements
+
+- macOS with Command Line Tools (`/usr/bin/python3`)
+- Homebrew on Apple Silicon (paths under `/opt/homebrew`): `brew install gnupg pinentry-mac`
+- an existing `~/.gnupg/gpg-agent.conf`
+
+No third-party Python packages are needed.
+
+## Try it
 
     /usr/bin/python3 tests/test_pinentry_cov.py
-    ./demo.sh        # справжній діалог на тимчасовому ключі, пароль: test
+    ./demo.sh        # real dialog, throwaway agent and key, password: test
 
-## Встановлення
+The demo does not touch `~/.gnupg` or your YubiKey.
 
-Ця тека є тестовою версією. Агент працює з копією в `~/.local/libexec/pinentry-cov`,
-тож правки тут не діють, доки не запустити інсталятор.
+## Install
 
-    ./install.sh              # тести, копіювання, підключення, reload агента
-    ./install.sh --uninstall  # повернути pinentry-mac і видалити копію
+    ./install.sh              # run tests, copy, configure and reload gpg-agent
+    ./install.sh --uninstall  # switch back to pinentry-mac and remove the copy
 
-Інсталятор змінює лише рядок `pinentry-program` у `~/.gnupg/gpg-agent.conf`.
+The agent runs the copy in `~/.local/libexec/pinentry-cov`, so edits in this
+directory have no effect until you run the installer again. Only the
+`pinentry-program` line in `gpg-agent.conf` is changed.
 
-## Обмеження
+## Limitations
 
-- Лише запити через `gpg-agent` (ssh, gpg). sudo йде через `pam_smartcard`.
-- Діалог з'являється лише тоді, коли потрібен PIN, а не на кожен підпис.
-- Запит через `ForwardAgent` виглядає як локальний процес `ssh`.
-- Це підказка, а не захист. Шлях до програми, ланцюжок і PID дає ядро, але рядок
-  «Запит» і текст у дужках беруться з argv, який процес може змінити, а програму
-  можна назвати як завгодно.
-- Аргументи команди видно на екрані, зокрема секрети, якщо вони там є.
-- Потрібен `/usr/bin/python3` (Command Line Tools). Без нього діалогу не буде.
+- Covers only requests that go through `gpg-agent` (SSH, GPG). `sudo` with
+  `pam_smartcard` does not use pinentry.
+- The dialog appears only when a PIN is needed, not for every signature. Enable
+  the YubiKey touch policy if you want to confirm each use.
+- Requests over `ForwardAgent` look like the local `ssh` process.
+- This is a hint, not a security boundary. The executable path, process chain and
+  PID come from the kernel, but the command line and the text in parentheses come
+  from argv, which a process can change, and a program can be given any name.
+- Command arguments are shown on screen, including any secrets in them.
+
+## License
+
+[MIT](LICENSE)
