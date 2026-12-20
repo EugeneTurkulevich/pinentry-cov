@@ -12,3 +12,7 @@ clang "${flags[@]}" -o build/test_pam test_pam.c -lpam
 ./build/test_pam "$PWD/build/pam_cov.so" $'чужий\033[2Jтекст' 'два слова'
 ./build/test_pam "$PWD/build/pam_cov.so" "$(printf 'x%.0s' {1..5000})" > build/long.txt
 tail -2 build/long.txt
+# Порожній argv[0] не повинен приховувати перший справжній аргумент
+(export FAKE=harmless; exec -a '' ./build/test_pam "$PWD/build/pam_cov.so" first last) > build/empty.txt
+grep -q 'pam_cov.so first last»' build/empty.txt || { echo "FAIL: порожній argv[0]" >&2; exit 1; }
+echo "argv: OK"

@@ -3,6 +3,7 @@
 // Модуль лише інформує: завжди повертає PAM_IGNORE і не впливає на рішення PAM.
 // Працює з правами root і читає чужі argv, тому: жодних дочірніх процесів,
 // усі буфери обмежені, назовні йде тільки дозволений набір символів.
+#include <crt_externs.h>
 #include <libproc.h>
 #include <pwd.h>
 #include <security/pam_appl.h>
@@ -83,6 +84,8 @@ static void put_untrusted(line_t *line, const char *s, size_t n, size_t max) {
     }
 }
 
+// Аргументи предка. Межа між шляхом і порожнім argv[0] тут неоднозначна, тому це
+// годиться лише для уточнення в дужках, а не для команди, яку підтверджує людина.
 static bool args_open(args_t *a, pid_t pid) {
     memset(a, 0, sizeof *a);
     int mib[] = {CTL_KERN, KERN_PROCARGS2, pid}, limit_mib[] = {CTL_KERN, KERN_ARGMAX}, limit = 0;
@@ -219,15 +222,15 @@ static void chain(pid_t pid, const char *home, emit_t emit, void *context) {
 
 // argv[0] процес обирає сам, тому програму беремо з ядра. Пробіли стискаються, а
 // довга команда переноситься: заповнювач не виштовхне справжню команду непомітно.
-static void command(args_t *args, const char *path, emit_t emit, void *context) {
+static void command(char *const *argv, int argc, const char *path, emit_t emit, void *context) {
     line_t out = {.len = 0};
-    size_t n;
     int lines = 1;
     bool space = false;
     put(&out, "Команда: «");
     put_untrusted(&out, *path ? path : "?", *path ? strlen(path) : 1, 200);
-    args_next(args, &n);
-    for (const char *s; (s = args_next(args, &n));) {
+    for (int a = 1; a < argc && argv[a]; a++) {
+        const char *s = argv[a];
+        size_t n = strlen(s);
         space = true;
         for (size_t i = 0; i < n;) {
             uint32_t c;
@@ -288,10 +291,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     show(pamh, line.text);
     char path[PROC_PIDPATHINFO_MAXSIZE] = "";
     if (proc_pidpath(getpid(), path, sizeof path) <= 0) path[0] = 0;
-    args_t args;
-    if (!args_open(&args, getpid())) args.argc = 0;
-    command(&args, path, show, pamh);
-    free(args.data);
+    command(*_NSGetArgv(), *_NSGetArgc(), path, show, pamh);
     return PAM_IGNORE;
 }
 
